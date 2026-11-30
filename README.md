@@ -40,7 +40,7 @@ pictures, charts, equations, fields (e.g. table of contents), footnotes, text bo
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/xGenDoc.git
+git clone https://github.com/cjphone/xGenDoc.git
 cd xGenDoc
 pip install -r requirements.txt
 ```
