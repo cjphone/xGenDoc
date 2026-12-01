@@ -21,6 +21,8 @@ xGenDoc lets you open, edit and save `.docx` files with a simple, familiar inter
 **Tables**
 - Insert tables and edit cell text
 - Insert / delete rows and columns, delete tables (right-click a cell)
+- Select cells: `Shift`+click selects a block, `Ctrl`+click adds/removes a cell, or right-click → *Select row / column / table* (`Esc` clears)
+- Cell background color: right-click → *Cell shading...* colors the selected cells (or just the clicked one)
 
 **Editing**
 - Undo / redo, cut / copy / paste, select all, find

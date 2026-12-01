@@ -46,6 +46,7 @@ except ImportError:  # pragma: no cover
     sys.exit(1)
 
 APP = "xGenDoc"
+LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Futuristic X Gen Logo.png")
 BASE_FAMILY = "Calibri"
 LINEBREAK = "↵"  # shown for a manual line break (Shift+Enter)
 STYLE_CHOICES = ["Normal", "Title", "Subtitle", "Heading 1", "Heading 2", "Heading 3",
@@ -1793,6 +1794,9 @@ class XGenDoc:
             w.destroy()
         self.cell_edits = [c for c in self.cell_edits if c[3] is not f]
         f.table_el = el
+        f.cells = {}                       # (row, col) of a cell's top-left -> info
+        f.sel = getattr(f, "sel", set())   # selected cells, as (row, col) keys
+        f.anchor = getattr(f, "anchor", None)
         seen = set()
         for r, cells in enumerate(rows):
             for c, cell in enumerate(cells):
@@ -1823,8 +1827,182 @@ class XGenDoc:
                 else:
                     e.config(state="readonly")
                 e.grid(row=r, column=c, columnspan=span, rowspan=rspan, padx=1, pady=1, sticky="nsew")
-                e.bind("<Button-3>", lambda ev, tc=cell._tc: self.table_menu(ev, f, tc))
+                key = (r, c)
+                f.cells[key] = {"tc": cell._tc, "entry": e, "span": span, "rspan": rspan}
+                e.bind("<Button-3>", lambda ev, tc=cell._tc, k=key: self.table_menu(ev, f, tc, k))
+                e.bind("<Button-1>", lambda ev, k=key: self.cell_click(f, k), add="+")
+                e.bind("<Shift-Button-1>", lambda ev, k=key: self.cell_select_to(f, k))
+                e.bind("<Control-Button-1>", lambda ev, k=key: self.cell_toggle(f, k))
+                e.bind("<Escape>", lambda ev: self.cell_select(f, set()))
+        f.sel = {k for k in f.sel if k in f.cells}
+        if f.anchor not in f.cells:
+            f.anchor = None
+        self.paint_cells(f)
         return True
+
+    # ------------------------------------------------- table cell selection
+    @staticmethod
+    def cell_fill(tc):
+        """Background (shading) color of a Word cell as 'RRGGBB', or None."""
+        tcPr = tc.find(qn("w:tcPr"))
+        shd = tcPr.find(qn("w:shd")) if tcPr is not None else None
+        fill = shd.get(qn("w:fill")) if shd is not None else None
+        if fill and re.fullmatch(r"[0-9A-Fa-f]{6}", fill):
+            return fill.upper()
+        return None
+
+    def paint_cells(self, f):
+        """Show each cell's shading, and a blue frame around the selected cells."""
+        for key, info in f.cells.items():
+            fill = self.cell_fill(info["tc"])
+            bg = f"#{fill}" if fill else "#ffffff"
+            fg = "#000000"
+            if fill:
+                r, g, b = (int(fill[i:i + 2], 16) for i in (0, 2, 4))
+                if 0.299 * r + 0.587 * g + 0.114 * b < 128:   # dark fill: Word shows light text
+                    fg = "#ffffff"
+            edge = "#1a73e8" if key in f.sel else bg
+            info["entry"].config(bg=bg, readonlybackground=bg, fg=fg, insertbackground=fg,
+                                 highlightthickness=2, highlightbackground=edge,
+                                 highlightcolor=edge if key in f.sel else "#9db9e8")
+
+    def cell_select(self, f, keys):
+        f.sel = set(keys)
+        self.paint_cells(f)
+
+    def cell_click(self, f, key):
+        f.anchor = key
+        if f.sel:
+            self.cell_select(f, set())
+
+    def cell_toggle(self, f, key):
+        f.anchor = key
+        self.cell_select(f, f.sel ^ {key})
+        f.cells[key]["entry"].focus_set()
+        return "break"
+
+    def cell_select_to(self, f, key):
+        """Select the rectangle of cells from the anchor cell to `key` (Shift+click)."""
+        a = f.anchor or key
+        r0, r1 = sorted((a[0], key[0]))
+        c0, c1 = sorted((a[1], key[1]))
+        self.cell_select(f, {k for k, i in f.cells.items()
+                             if k[0] <= r1 and k[0] + i["rspan"] - 1 >= r0
+                             and k[1] <= c1 and k[1] + i["span"] - 1 >= c0})
+        f.cells[key]["entry"].focus_set()
+        return "break"
+
+    def cell_select_line(self, f, key, what):
+        info = f.cells[key]
+        if what == "row":
+            lo, hi = key[0], key[0] + info["rspan"] - 1
+            keys = {k for k, i in f.cells.items() if k[0] <= hi and k[0] + i["rspan"] - 1 >= lo}
+        elif what == "col":
+            lo, hi = key[1], key[1] + info["span"] - 1
+            keys = {k for k, i in f.cells.items() if k[1] <= hi and k[1] + i["span"] - 1 >= lo}
+        else:
+            keys = set(f.cells)
+        f.anchor = key
+        self.cell_select(f, keys)
+
+    @staticmethod
+    def _set_tc_fill(tc, color):
+        tcPr = tc.find(qn("w:tcPr"))
+        if tcPr is None:
+            if not color:
+                return
+            tcPr = OxmlElement("w:tcPr")
+            tc.insert(0, tcPr)
+        old = tcPr.find(qn("w:shd"))
+        if old is not None:
+            tcPr.remove(old)
+        if not color:
+            return
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), color)
+        later = {"noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark",
+                 "headers", "cellIns", "cellDel", "cellMerge", "tcPrChange"}   # schema order
+        nxt = next((ch for ch in tcPr if local(ch.tag) in later), None)
+        if nxt is not None:
+            nxt.addprevious(shd)
+        else:
+            tcPr.append(shd)
+
+    @staticmethod
+    def _vmerged_tcs(tc):
+        """The cell `tc` plus the cells below it that are merged into it (vMerge)."""
+        def grid_col(t):
+            col = 0
+            for prev in t.itersiblings(qn("w:tc"), preceding=True):
+                gs = prev.find(qn("w:tcPr") + "/" + qn("w:gridSpan"))
+                v = gs.get(qn("w:val")) if gs is not None else "1"
+                col += int(v) if v and v.isdigit() else 1
+            return col
+
+        out = [tc]
+        col = grid_col(tc)
+        tr = tc.getparent()
+        for row in tr.itersiblings(qn("w:tr")):
+            below = next((t for t in row.findall(qn("w:tc")) if grid_col(t) == col), None)
+            vm = below.find(qn("w:tcPr") + "/" + qn("w:vMerge")) if below is not None else None
+            if vm is None or (vm.get(qn("w:val")) or "continue") != "continue":
+                break
+            out.append(below)
+        return out
+
+    def shade_cells(self, f, keys, color):
+        """Give the cells `keys` the background color `color` ('RRGGBB', None = none)."""
+        self.apply_cell_edits(f)
+        for k in keys:
+            if k in f.cells:
+                for tc in self._vmerged_tcs(f.cells[k]["tc"]):
+                    self._set_tc_fill(tc, color)
+        self.paint_cells(f)
+        self.mark_dirty()
+
+    SHADES = ["FFFFFF", "F2F2F2", "D9D9D9", "BFBFBF", "808080", "404040", "000000",
+              "DEEAF6", "BDD7EE", "9DC3E6", "2E75B6", "1F3864",
+              "E2EFDA", "C6E0B4", "A9D08E", "548235",
+              "FFF2CC", "FFE699", "FFD966", "BF9000",
+              "FCE4D6", "F8CBAD", "F4B084", "C55A11",
+              "FFC7CE", "FF9999", "FF0000", "C00000",
+              "E4DFEC", "CCC0DA", "7030A0", "00B0F0"]
+
+    def shading_palette(self, f, keys, x, y):
+        """Popup to pick a background color for the table cells `keys`."""
+        top = tk.Toplevel(self.root)
+        top.overrideredirect(True)
+        top.configure(bg="#ffffff", bd=1, relief="solid")
+        top.geometry(f"+{x}+{y}")
+        cols = 8
+
+        def pick(c):
+            top.destroy()
+            self.shade_cells(f, keys, c)
+
+        tk.Label(top, text=f"Cell shading ({len(keys)} cell{'s' if len(keys) != 1 else ''})",
+                 bg="#ffffff", fg="#444444").grid(row=0, column=0, columnspan=cols, sticky="w", padx=4, pady=(4, 2))
+        for n, c in enumerate(self.SHADES):
+            sw = tk.Frame(top, bg=f"#{c}", width=20, height=20, bd=1, relief="solid", cursor="hand2")
+            sw.grid(row=1 + n // cols, column=n % cols, padx=2, pady=2)
+            sw.bind("<Button-1>", lambda e, c=c: pick(c))
+        last = 1 + (len(self.SHADES) + cols - 1) // cols
+
+        def more():
+            top.destroy()
+            res = colorchooser.askcolor(title="Cell shading", parent=self.root)
+            if res and res[1]:
+                self.shade_cells(f, keys, res[1].lstrip("#").upper())
+
+        tk.Button(top, text="No color", relief="flat", bg="#ffffff", anchor="w",
+                  command=lambda: pick(None)).grid(row=last, column=0, columnspan=cols, sticky="ew", padx=4)
+        tk.Button(top, text="More colors...", relief="flat", bg="#ffffff", anchor="w",
+                  command=more).grid(row=last + 1, column=0, columnspan=cols, sticky="ew", padx=4, pady=(0, 4))
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.bind("<FocusOut>", lambda e: top.after(150, lambda: top.winfo_exists() and top.destroy()))
+        top.focus_force()
 
     def apply_cell_edits(self, frame=None):
         """Write typed cell text into the Word table (keeps the cell's formatting)."""
@@ -1912,8 +2090,21 @@ class XGenDoc:
         if kids:
             kids[0].focus_set()
 
-    def table_menu(self, ev, f, tc):
+    def table_menu(self, ev, f, tc, key):
+        if key not in f.sel:               # right-click outside the selection: act on this cell
+            f.anchor = key
+            self.cell_select(f, set())
+        keys = set(f.sel) or {key}
         m = tk.Menu(self.root, tearoff=0)
+        n = len(keys)
+        m.add_command(label=f"Cell shading{f' ({n} cells)' if n > 1 else ''}...",
+                      command=lambda: self.shading_palette(f, keys, ev.x_root, ev.y_root))
+        m.add_command(label="Select row", command=lambda: self.cell_select_line(f, key, "row"))
+        m.add_command(label="Select column", command=lambda: self.cell_select_line(f, key, "col"))
+        m.add_command(label="Select table", command=lambda: self.cell_select_line(f, key, "all"))
+        if f.sel:
+            m.add_command(label="Clear selection", command=lambda: self.cell_select(f, set()))
+        m.add_separator()
         m.add_command(label="Insert row above", command=lambda: self.table_op(f, tc, "row", -1))
         m.add_command(label="Insert row below", command=lambda: self.table_op(f, tc, "row", +1))
         m.add_command(label="Insert column left", command=lambda: self.table_op(f, tc, "col", -1))
@@ -1989,6 +2180,7 @@ class XGenDoc:
                     grid.remove(gref)
             # keep the table the same overall width
             self._scale_widths(el, n / (n + 1) if what == "col" else n / (n - 1))
+        f.sel, f.anchor = set(), None      # the grid changed: positions no longer match
         self.fill_table(f, el)
         self.mark_dirty()
         self.schedule_markers()
@@ -2267,6 +2459,9 @@ class XGenDoc:
                     elif local(child.tag) == "tbl":
                         parts.append(self._table_html(child))
                 attrs = (f' colspan="{span}"' if span > 1 else "") + (f' rowspan="{rowspan}"' if rowspan > 1 else "")
+                fill = self.cell_fill(tc)
+                if fill:
+                    attrs += f' style="background-color:#{fill}"'
                 out.append(f"<td{attrs}>{'<br>'.join(parts) or '&nbsp;'}</td>")
             out.append("</tr>")
         out.append("</table>")
@@ -2348,7 +2543,8 @@ class XGenDoc:
   .m {{ display: inline-block; width: 0.3in; text-indent: 0; }}
   img {{ max-width: 100%; }}
   table.t {{ border-collapse: collapse; margin: 4pt 0 10pt; width: 100%; page-break-inside: auto; }}
-  table.t td {{ border: 1px solid #000; padding: 3pt 5pt; vertical-align: top; font-size: 10.5pt; }}
+  table.t td {{ border: 1px solid #000; padding: 3pt 5pt; vertical-align: top; font-size: 10.5pt;
+               -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
   tr {{ page-break-inside: avoid; }}
   @media screen {{ body {{ margin: 30px auto; }} }}
 </style></head>
@@ -2453,10 +2649,39 @@ class XGenDoc:
         t.focus_set()
 
     def about(self):
-        messagebox.showinfo(APP, "xGenDoc - a small editor for .docx files.\n\n"
-                            "Editable: text, bold/italic/underline, size, styles, alignment, table cells.\n"
-                            "Pictures, equations, fields, headers and footers are kept unchanged.\n"
-                            f"Shift+Enter inserts a line break (shown as {LINEBREAK}).")
+        msg = ("xGenDoc - a small editor for .docx files.\n\n"
+               "Editable: text, bold/italic/underline, size, styles, alignment,\n"
+               "table cells and cell shading.\n"
+               "Pictures, equations, fields, headers and footers are kept unchanged.\n"
+               f"Shift+Enter inserts a line break (shown as {LINEBREAK}).")
+        logo = None
+        if Image is not None and os.path.exists(LOGO_PATH):
+            try:
+                img = Image.open(LOGO_PATH).convert("RGB")
+                img.thumbnail((220, 220), Image.LANCZOS)
+                logo = ImageTk.PhotoImage(img)
+            except Exception:
+                logo = None
+        if logo is None:
+            messagebox.showinfo(APP, msg, parent=self.root)
+            return
+        dlg = tk.Toplevel(self.root, bg="#000000")
+        dlg.title(f"About {APP}")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.logo = logo                    # keep a reference, or Tk drops the image
+        tk.Label(dlg, image=logo, bg="#000000", bd=0).pack(padx=30, pady=(20, 10))
+        tk.Label(dlg, text=msg, justify="center", bg="#000000", fg="#ffffff",
+                 font=(BASE_FAMILY, 10)).pack(padx=24, pady=(0, 12))
+        tk.Button(dlg, text="OK", width=10, command=dlg.destroy).pack(pady=(0, 16))
+        dlg.bind("<Return>", lambda e: dlg.destroy())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 3
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+        dlg.grab_set()
+        dlg.focus_set()
 
 
 def main():
